@@ -162,16 +162,16 @@ def suggest(nid, frm, to, rev, give, get) -> dict:
             "revision": rev, "give": r.normalize_lines(give), "get": r.normalize_lines(get)}
 
 
-def expect_rejection(data: bytes, table: dict) -> dict:
+def expect_rejection(data: bytes, table: dict, highest: int = r.NEGOTIATION_FORMAT) -> dict:
     """What a receiver answers to `data`, from the codec and hash resolution alone."""
     try:
-        msg = r.decode_message(data, d)
+        msg = r.decode_message(data, d, highest)
         if msg["type"] == "SUGGEST":
             r.resolve_lines(msg, table, d)
     except r.AttError as e:
         return {"att": e.code}
     except r.Rejected as e:
-        nid, rev = r._echo(data)
+        nid, rev = r._echo(data, highest)
         return {"status": e.status, "detail": e.detail,
                 "receipt": r.encode_receipt(e.status, nid, rev, e.detail).hex()}
     raise AssertionError(f"expected {data.hex()} to be rejected")
@@ -663,6 +663,272 @@ def negotiation_vectors(cards: list[dict]) -> tuple[dict, str]:
     return doc, summary
 
 
+# --- negotiation format 2 (SPEC.md 6.5.12) ------------------------------------------------------
+
+def line2(identity: dict, quantity: int = 1, condition: int = 0, language: int = 0) -> dict:
+    return {**line(identity, quantity, condition), "language": language}
+
+
+def negotiation_v2_vectors(cards: list[dict], give: dict, both: dict, other: dict, absent: dict,
+                           give40: list[dict], get40: list[dict]) -> tuple[dict, str]:
+    table = r.build_reverse_table(cards, d)
+    f2 = r.NEGOTIATION_FORMAT_2
+
+    def sug(give, get, rev=1, **kw) -> dict:
+        return {"format": f2, "type": "SUGGEST", "negotiationId": NID_1, "from": SID_A,
+                "to": SID_B, "revision": rev, "give": give, "get": get, **kw}
+
+    def norm(lines) -> list[dict]:
+        return r.normalize_lines(lines, f2)
+
+    def message_vector(msg: dict, note: str) -> dict:
+        data = r.encode_message(msg, d)
+        assert r.decode_message(data, d, f2) == msg, "decode(encode(m)) != m"
+        v = {"note": note, "message": msg, "bytesHex": data.hex(), "length": len(data)}
+        if msg["type"] == "SUGGEST":
+            v["digest"] = r.suggest_digest(data[r.NEG_HEADER_BYTES:])
+        return v
+
+    small = sug(norm([line2(give, 1, 2, 2)]),
+                norm([line2(both, 1, 2, 1), line2(both, 2, 2, 2), line2(both, 1, 5, 0)]))
+    small_bytes = r.encode_message(small, d)
+    big = sug(norm([line2(x, 1 + i % 4, i % 8, i % 6) for i, x in enumerate(give40)]),
+              norm([line2(x, 1 + i % 3, (7 - i) % 8, 5 - i % 6) for i, x in enumerate(get40)]), 7)
+    messages = [
+        message_vector(small, "SUGGEST: a German card to give, and one card three times to get, in "
+                              "two languages and two conditions; lines ascend by (hash, last byte), "
+                              "so the line with no language comes first"),
+        message_vector(big, "SUGGEST at the 40-line maximum: still 494 bytes"),
+        message_vector(sug(norm([line2(other, 1, 9, 6)]), []),
+                       "condition 9 and language 6 are reserved: valid on the wire, each read as 0"),
+        message_vector({"format": f2, "type": "ACCEPT", "negotiationId": NID_1, "from": SID_B,
+                        "to": SID_A, "revision": 1,
+                        "digest": r.suggest_digest(small_bytes[r.NEG_HEADER_BYTES:])},
+                       "ACCEPT of the first SUGGEST"),
+        message_vector({"format": f2, "type": "DECLINE", "negotiationId": NID_1, "from": SID_B,
+                        "to": SID_A, "revision": 1, "reason": 0}, "DECLINE"),
+        message_vector({"format": f2, "type": "CANCEL", "negotiationId": NID_1, "from": SID_A,
+                        "to": SID_B, "revision": 4}, "CANCEL"),
+    ]
+
+    lines_in = [line2(both, 1, 2, 2), line2(both, 1, 2, 1), line2(both, 2, 2, 2),
+                line2(give, 1, 0, 0)]
+    normalization = [
+        {"note": "format 2: merges only lines equal in hash, condition and language",
+         "format": f2, "input": lines_in, "expect": r.normalize_lines(lines_in, f2)},
+        {"note": "the same lines for a format 1 peer: the language is dropped and lines that "
+                 "differed only in language are added together",
+         "format": 1, "input": lines_in, "expect": r.normalize_lines(lines_in, 1)},
+    ]
+
+    rejections = []
+
+    def rej(data: bytes, note: str, status: str, own: int = f2) -> None:
+        got = expect_rejection(data, table, own)
+        assert got.get("status", got.get("att")) == status, (note, got)
+        rejections.append({"note": note, "ownFormat": own, "bytesHex": data.hex(), "expect": got})
+
+    two = norm([line2(both, 1, 2, 1), line2(both, 1, 2, 2)])
+    rej(small_bytes, "format 2 to a receiver that implements format 1 only", "UNSUPPORTED_FORMAT", 1)
+    rej(b"\x03" + small_bytes[1:], "format 3: detail is 2, id and revision are zero",
+        "UNSUPPORTED_FORMAT")
+    rej(r.pack_message(sug(list(reversed(two)), [])),
+        "one hash and condition in two languages, in descending order", "MALFORMED")
+    rej(r.pack_message(sug([two[0], two[0]], [])), "the same line twice", "MALFORMED")
+    rej(r.pack_message(sug([{**two[0], "quantity": 0}], [])),
+        "quantity 0: the receipt echoes the id and revision of a format 2 header", "MALFORMED")
+    rej(small_bytes + b"\x00", "one trailing byte", "MALFORMED")
+    rej(r.pack_message(sug(norm([line2(absent, 1, 0, 2)]), [])),
+        "a card the receiver's catalog does not hold", "UNKNOWN_CARDS")
+
+    features = [{"note": note, "peerInfo": {"features": {"negotiation": peer}}, "ownFormat": own,
+                 "expectFormat": r.negotiated_format(own, {"features": {"negotiation": peer}})}
+                for own, peer, note in [(2, 1, "new to old: format 1"), (1, 2, "old to new: format 1"),
+                                        (2, 2, "both new: format 2"), (2, 3, "a later peer: format 2")]]
+
+    devices = {"A": {"sessionId": SID_A, "matches": [SID_B], "highestFormat": f2},
+               "B": {"sessionId": SID_B, "matches": [SID_A], "highestFormat": f2}}
+    eps = {k: r.NegotiationEndpoint(v["sessionId"], v["matches"], d, table, v["highestFormat"])
+           for k, v in devices.items()}
+    steps, now = [], 1000
+
+    def ev(device: str, event: dict, note: str) -> dict:
+        nonlocal now
+        now += 2
+        event = {**event, "now": now}
+        out = eps[device].apply(event)
+        steps.append({"note": note, "device": device, "event": event,
+                      "expect": {"output": out, "state": r.snapshot(eps[device].state)}})
+        return out
+
+    def exchange(src: str, dst: str, sent: dict, note: str) -> None:
+        got = ev(dst, {"type": "incoming", "data": sent["send"],
+                       "connectionInfoId": devices[src]["sessionId"]}, note)
+        assert got["status"] == "OK", got
+        ev(src, {"type": "delivery", "receipt": got["receipt"]}, "the receipt, still format 1")
+
+    exchange("A", "B", ev("A", {"type": "suggest", "format": f2, "peer": SID_B,
+                                "negotiationId": NID_1, "give": small["give"],
+                                "get": small["get"]}, "A suggests in format 2"), "B receives it")
+    exchange("B", "A", ev("B", {"type": "suggest", "format": f2, "peer": SID_A,
+                                "negotiationId": NID_2, "give": two, "get": small["give"]},
+                          "B answers with only the two languages it can give"),
+             "A receives revision 2 under the same id")
+    exchange("A", "B", ev("A", {"type": "accept"}, "the ACCEPT is in the suggestion's format"),
+             "B is ACCEPTED")
+    assert all(e.state["negotiation"]["state"] == "ACCEPTED" for e in eps.values())
+
+    doc = {
+        "$comment": "Generated by make_vectors.py from reference.py. Do not hand-edit. "
+                    "SPEC.md 6.5.12: negotiation format 2. Everything not repeated here is as in "
+                    "negotiation-v1.json.",
+        "protocol": {"feature": r.FEATURE_NEGOTIATION, "format": f2,
+                     "receiptFormat": r.RECEIPT_FORMAT, "lineBytes": r.NEG_LINE_BYTES,
+                     "maxLines": r.NEG_MAX_LINES,
+                     "lineLanguages": {str(k): v for k, v in r.LINE_LANGUAGES.items()}},
+        "definition": {"game": d.game, "definitionVersion": d.doc["definitionVersion"]},
+        "catalog": {"note": "Every identity a receiver in these vectors can resolve, with its hash.",
+                    "identities": [{"identity": i, "hash": h} for h, i in sorted(table.items())]},
+        "features": features,
+        "messages": messages,
+        "lineNormalization": normalization,
+        "rejections": rejections,
+        "scenario": {"note": "Replayed like the scenarios of negotiation-v1.json. A suggest event "
+                             "carries the negotiated format.",
+                     "devices": devices, "steps": steps},
+    }
+    return doc, (f"{len(messages)} messages, {len(rejections)} rejections, "
+                 f"{len(features)} feature cases, {len(steps)} scenario steps")
+
+
+def replay_negotiation_v2(doc: dict) -> None:
+    """replay_negotiation for the format 2 file, which holds one scenario and no receipts."""
+    doc = json.loads(json.dumps(doc))
+    table = r.build_reverse_table([c["identity"] for c in doc["catalog"]["identities"]], d)
+    for v in doc["messages"]:
+        assert r.decode_message(bytes.fromhex(v["bytesHex"]), d, r.NEGOTIATION_FORMAT_2) == v["message"]
+        assert r.encode_message(v["message"], d).hex() == v["bytesHex"]
+    for v in doc["lineNormalization"]:
+        assert r.normalize_lines(v["input"], v["format"]) == v["expect"], v["note"]
+    for v in doc["rejections"]:
+        assert expect_rejection(bytes.fromhex(v["bytesHex"]), table, v["ownFormat"]) == v["expect"], v["note"]
+    eps = {name: r.NegotiationEndpoint(dev["sessionId"], dev["matches"], d, table, dev["highestFormat"])
+           for name, dev in doc["scenario"]["devices"].items()}
+    for st in doc["scenario"]["steps"]:
+        assert eps[st["device"]].apply(st["event"]) == st["expect"]["output"], st
+        assert r.snapshot(eps[st["device"]].state) == st["expect"]["state"], st
+    print(f"selftest: format 2 vectors replay from their own data ({len(doc['scenario']['steps'])} scenario steps)")
+
+
+# --- card languages (SPEC.md 6.6) ----------------------------------------------------------------
+
+def languages_vectors(give: dict, both: dict, get: dict, other: dict) -> tuple[dict, str]:
+    h = {name: r.card_hash(i, d) for name, i in [
+        ("give", give), ("both", both), ("get", get), ("notConfirmed", other)]}
+    confirmed = sorted([h["give"], h["both"]])
+    peer_confirmed = sorted([h["get"], h["both"]])
+    disclosed = set(confirmed) | set(peer_confirmed)
+
+    masks = []
+    for kind, languages, any_language, note in [
+            ("have", ["DE", "DE", "EN"], None, "copies in two languages"),
+            ("have", [None], None, "one copy, language not known"),
+            ("have", ["IT", None], None, "one Italian copy and one not known"),
+            ("want", ["FR"], False, "wants French, and matches on the specific language"),
+            ("want", ["FR"], True, "wants French, but matches on any language"),
+            ("want", [None], False, "a want that names no language accepts any")]:
+        mask = r.have_mask(languages) if kind == "have" else r.want_mask(languages, any_language)
+        entry = {"note": note, "kind": kind, "languages": languages, "expectMask": mask}
+        if any_language is not None:
+            entry["anyLanguage"] = any_language
+        masks.append(entry)
+
+    def payload(records: list[dict], note: str) -> dict:
+        records = sorted(records, key=lambda x: x["hash"])
+        data = r.encode_languages(records, disclosed)
+        assert r.decode_languages(data, disclosed) == records
+        return {"note": note, "records": records, "bytesHex": data.hex()}
+
+    payloads = [
+        payload([{"hash": h["give"], "have": 0x02, "want": 0},
+                 {"hash": h["both"], "have": 0x81, "want": 0x04},
+                 {"hash": h["get"], "have": 0, "want": 0x80}],
+                "the central's records: one card it gives, one it gets, one both ways"),
+        payload([{"hash": h["give"], "have": 0, "want": 0x02}], "a single record"),
+        payload([{"hash": h["get"], "have": 0x20, "want": 0}],
+                "a language this version does not name (bit 5): valid"),
+    ]
+
+    def rec(name: str, have: int = 1, want: int = 0) -> bytes:
+        return bytes.fromhex(h[name]) + bytes([have, want])
+
+    low, high = sorted(["give", "both"], key=lambda k: h[k])
+    rejections = []
+    for data, note, expect in [
+            (b"", "empty", "att"), (rec(low)[:-1], "9 bytes", "att"),
+            (rec(low) + b"\x00", "11 bytes", "att"), (rec(low) * 49, "49 records", "att"),
+            (rec(high) + rec(low), "not ascending by hash", "ignored"),
+            (rec(low) + rec(low), "the same card twice", "ignored"),
+            (rec(low, 0, 0), "neither have nor want", "ignored"),
+            (rec("notConfirmed"), "a card that was not confirmed on this connection", "ignored")]:
+        try:
+            r.decode_languages(data, disclosed)
+        except r.AttError as e:
+            got = {"att": e.code}
+        except ValueError:
+            got = {"ignored": True}
+        else:
+            raise AssertionError(note)
+        assert expect in got, (note, got)
+        rejections.append({"note": note, "bytesHex": data.hex(), "expect": got})
+
+    matches = [{"note": note, "have": have, "want": want, "expect": r.language_match(have, want)}
+               for have, want, note in [
+                   (0x02, 0x02, "German for German"),
+                   (0x03, 0x06, "one language in common"),
+                   (0x01, 0x02, "English for German: hidden"),
+                   (0x80, 0x02, "the holder does not know the language"),
+                   (0x81, 0x02, "English, and a copy not known, for German"),
+                   (0x81, 0x01, "a known copy fits, so the other does not matter"),
+                   (0x01, 0x80, "any language will do"),
+                   (0x01, 0x82, "prefers German, any will do"),
+                   (0x80, 0x80, "any language will do, holder does not know"),
+                   (None, 0x02, "the holder sent no record (an older version)"),
+                   (None, 0x80, "no record, but any language will do"),
+                   (0x01, None, "the other side's want has no record"),
+                   (0x20, 0x20, "the same later language on both sides"),
+                   (0x20, 0x02, "a later language for German: hidden")]]
+    assert {m["expect"] for m in matches} == {"sure", "notKnown", "hidden"}
+
+    features = [{"note": note, "peerInfo": info,
+                 "expectSupported": r.peer_feature_version(info, r.FEATURE_LANGUAGES) is not None}
+                for info, note in [
+                    ({"features": {"negotiation": 2, "languages": 1}}, "declared"),
+                    ({"features": {"languages": 2}}, "a later version still supports version 1"),
+                    ({"features": {"negotiation": 1}}, "an older app: skip the step"),
+                    ({"features": {"languages": True}}, "not a number"), ({}, "no features")]]
+
+    doc = {
+        "$comment": "Generated by make_vectors.py from reference.py. Do not hand-edit. "
+                    "SPEC.md 6.6: card languages, optional feature 'languages', version 1.",
+        "protocol": {
+            "feature": r.FEATURE_LANGUAGES, "version": r.LANGUAGES_VERSION,
+            "characteristic": {
+                "Languages": str(uuid.uuid5(PROTOCOL_NAMESPACE, "characteristic:Languages"))},
+            "recordBytes": r.LANGUAGE_RECORD_BYTES, "maxRecords": r.MAX_LANGUAGE_RECORDS,
+            "languageBits": r.LANGUAGE_BITS, "notKnownOrAny": r.NOT_KNOWN},
+        "connection": {"confirmed": confirmed, "peerConfirmed": peer_confirmed,
+                       "cards": h,
+                       "note": "Payloads and rejections are judged on a connection with these "
+                               "results. 'ignored': the value is used as if nothing was sent."},
+        "features": features, "masks": masks, "payloads": payloads, "rejections": rejections,
+        "matches": {"note": "For a user who matches on the specific language. null: no record.",
+                    "list": matches},
+    }
+    return doc, (f"{len(masks)} masks, {len(payloads)} payloads, {len(rejections)} rejections, "
+                 f"{len(matches)} matches")
+
+
 def main() -> int:
     selftest_variant_key()
     cards, skipped = catalog()
@@ -795,11 +1061,20 @@ def main() -> int:
     }
 
     neg_doc, neg_summary = negotiation_vectors(cards)
+    numbers = list(range(2, 10)) + list(range(11, 23))
+    neg2_doc, neg2_summary = negotiation_v2_vectors(
+        cards, give=SOR_FOIL, both=JTL_100, other=LOF_FOIL, absent=NOT_IN_SAMPLE,
+        give40=[ident("LOF", n, "standard") for n in numbers],
+        get40=[ident("JTL", n, "standard") for n in numbers])
+    replay_negotiation_v2(neg2_doc)
+    lang_doc, lang_summary = languages_vectors(give=SOR_FOIL, both=JTL_100, get=SOR_5, other=LOF_FOIL)
     files = [
         (HERE / "vectors" / "swu-v1.json", doc,
          f"{len(encodings)} encodings, {len(rejections)} rejections, "
          f"filter bitsSet={filt.bits_set}/{r.FILTER_BITS}"),
         (HERE / "vectors" / "negotiation-v1.json", neg_doc, neg_summary),
+        (HERE / "vectors" / "negotiation-v2.json", neg2_doc, neg2_summary),
+        (HERE / "vectors" / "languages-v1.json", lang_doc, lang_summary),
     ]
 
     if "--check" in sys.argv:

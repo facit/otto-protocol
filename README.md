@@ -15,8 +15,10 @@ implementable without guessing.
 | [`reference.py`](reference.py) | Executable reference implementation of canonicalization, encoding, hashing and the filter, and of the optional negotiation feature (§6.5): message and receipt codecs, line ordering, hash resolution, feature discovery and the state machine as a pure function. Dependency-free, game-agnostic, no transport. |
 | [`vectors/swu-v1.json`](vectors/swu-v1.json) | Conformance test vectors for §4–§6.2. Generated from `reference.py`. |
 | [`vectors/negotiation-v1.json`](vectors/negotiation-v1.json) | Conformance vectors for the negotiation feature (§6.5, format 1), with `swu` as the worked example: message, receipt and rejection bytes, feature discovery, and state-machine scenarios as plain data. Generated from `reference.py`. |
+| [`vectors/negotiation-v2.json`](vectors/negotiation-v2.json) | Conformance vectors for negotiation format 2 (§6.5.12), which adds a language per line. Generated from `reference.py`. |
+| [`vectors/languages-v1.json`](vectors/languages-v1.json) | Conformance vectors for the card languages feature (§6.6): masks, payloads, rejected values and match results. Generated from `reference.py`. |
 | [`validate.py`](validate.py) | Checks a definition file against the rules §4.6 says the JSON Schema structurally cannot enforce; with `--base OLD.json`, also that `finishes` stayed append-only and `definitionVersion` increased. |
-| [`make_vectors.py`](make_vectors.py) | Regenerates both vector files; `--check` asserts they still match `reference.py`. It also runs self-tests, including a replay of the negotiation vectors from their own data. |
+| [`make_vectors.py`](make_vectors.py) | Regenerates all vector files; `--check` asserts they still match `reference.py`. It also runs self-tests, including a replay of the negotiation vectors from their own data. |
 | [`testdata/swu-catalog-sample.json`](testdata/swu-catalog-sample.json) | A small vendored sample of real card identities that `make_vectors.py` builds the vectors from. Test data, not a catalog. |
 | [`check_app_bundle.py`](check_app_bundle.py) | App tooling, not part of the protocol: `python3 check_app_bundle.py /path/to/app-repo` checks that an app's bundled copies of the definition and vectors are byte-identical to the files here. |
 
@@ -56,6 +58,9 @@ Work in this order:
    plain data so your own state machine can replay them without any of this repository's code.
    Only then the transport of §6.5.3: the `Negotiation` characteristic, delivery by session id,
    and a real 494-byte write on real hardware.
+7. **Languages (optional, §6.6 and §6.5.12).** Only if your users care which language a card is
+   printed in. Reproduce `vectors/languages-v1.json` and `vectors/negotiation-v2.json`, then check
+   that a peer without the feature still gets exactly the exchange it got before.
 
 ## Definition files
 

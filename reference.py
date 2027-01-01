@@ -245,7 +245,7 @@ class BloomFilter:
 
 
 # ================================================================================================
-# Trade negotiation (SPEC.md 6.5): optional feature "negotiation", format 1
+# Trade negotiation (SPEC.md 6.5): optional feature "negotiation", formats 1 and 2
 # ================================================================================================
 #
 # Plain data throughout, so the vectors can carry it: a session id or negotiation id is a
@@ -257,9 +257,15 @@ class BloomFilter:
 #   ACCEPT   {..., "type": "ACCEPT", "digest": "<16 hex>"}
 #   DECLINE  {..., "type": "DECLINE", "reason": int}
 #   CANCEL   {..., "type": "CANCEL"}
+#
+# Format 2 (SPEC.md 6.5.12) differs in two places only: "format" is 2, and a line also has
+# "language", sent in the high 4 bits of the condition byte. Every function below defaults to
+# format 1, so an implementation of format 1 alone behaves exactly as before.
 
 FEATURE_NEGOTIATION = "negotiation"
-NEGOTIATION_FORMAT = 1           # the highest (and only) format this file implements
+NEGOTIATION_FORMAT = 1           # the format every implementation of the feature accepts
+NEGOTIATION_FORMAT_2 = 2         # adds a language per line (SPEC.md 6.5.12)
+RECEIPT_FORMAT = 1               # receipts keep their layout and format byte in format 2
 NEG_HEADER_BYTES = 52
 NEG_LINE_BYTES = 11
 NEG_MAX_LINES = 40
@@ -280,6 +286,9 @@ STATUS_CODES = {v: k for k, v in STATUSES.items()}
 #: Optional per-line card condition (SPEC.md 6.5.4). 0 = not stated; 8..255 reserved and read as 0.
 CONDITIONS = {0: "notStated", 1: "mint", 2: "nearMint", 3: "excellent", 4: "good",
               5: "lightPlayed", 6: "played", 7: "poor"}
+
+#: Per-line card language in format 2 (SPEC.md 6.5.12). 6..15 are reserved and read as 0.
+LINE_LANGUAGES = {0: "notStated", 1: "EN", 2: "DE", 3: "FR", 4: "ES", 5: "IT"}
 
 #: Reference values (SPEC.md 6.5.8): SHOULD, not interoperability requirements.
 IDLE_TIMEOUT_S = 600
@@ -362,28 +371,33 @@ def make_line(identity: dict, d: Definition, quantity: int, condition: int = 0) 
 
 
 def line_key(line: dict) -> tuple[int, int]:
-    """Line identity for ordering and merging: (hash, condition)."""
-    return int(line["hash"], 16), line["condition"]
+    """Line identity for ordering and merging: (hash, last byte of the line). In format 1 that
+    byte is the condition; in format 2 it is language and condition."""
+    return int(line["hash"], 16), line.get("language", 0) << 4 | line["condition"]
 
 
-def normalize_lines(lines: list[dict]) -> list[dict]:
-    """Merge lines with the same (hash, condition) by adding quantities, then sort ascending.
+def normalize_lines(lines: list[dict], fmt: int = NEGOTIATION_FORMAT) -> list[dict]:
+    """Merge lines with the same identity by adding quantities, then sort ascending.
 
     For a sender whose own lines carry more than the wire does (a binder, a note): those lines
-    collapse here. Raises ValueError if a merged quantity exceeds 255 or two lines with one hash
-    disagree on finish (the hash alone decides the card, so they cannot both be right).
+    collapse here. Format 1 carries no language, so lines that differ only in language merge.
+    Raises ValueError if a merged quantity exceeds 255 or two lines with one hash disagree on
+    finish (the hash alone decides the card, so they cannot both be right).
     """
     merged: dict[tuple[int, int], dict] = {}
     finish_of: dict[int, int] = {}
     for line in lines:
-        key = line_key(line)
+        sent = {"hash": line["hash"].lower(), "finish": line["finish"],
+                "quantity": line["quantity"], "condition": line["condition"]}
+        if fmt >= NEGOTIATION_FORMAT_2:
+            sent["language"] = line.get("language", 0)
+        key = line_key(sent)
         if finish_of.setdefault(key[0], line["finish"]) != line["finish"]:
             raise ValueError(f"hash {line['hash']} appears with two different finish bytes")
         if key in merged:
             merged[key]["quantity"] += line["quantity"]
         else:
-            merged[key] = {"hash": line["hash"].lower(), "finish": line["finish"],
-                           "quantity": line["quantity"], "condition": line["condition"]}
+            merged[key] = sent
     out = [merged[k] for k in sorted(merged)]
     for line in out:
         if not 1 <= line["quantity"] <= 255:
@@ -399,6 +413,11 @@ def mirror(proposal: dict) -> dict:
 def condition_for_display(condition: int) -> int:
     """Reserved condition values (8..255) are read as 0, "not stated"."""
     return condition if condition in CONDITIONS else 0
+
+
+def line_language_for_display(language: int) -> int:
+    """Reserved line languages (6..15) are read as 0, "not stated"."""
+    return language if language in LINE_LANGUAGES else 0
 
 
 def wins_tie(a_id: str, b_id: str) -> bool:
@@ -430,7 +449,7 @@ def pack_message(msg: dict) -> bytes:
             buf += bytes.fromhex(line["hash"])
             buf.append(line["finish"] & 0xFF)
             buf.append(line["quantity"] & 0xFF)
-            buf.append(line["condition"] & 0xFF)
+            buf.append(line_key(line)[1] & 0xFF)
     elif t == "ACCEPT":
         buf += bytes.fromhex(msg["digest"])
     elif t == "DECLINE":
@@ -441,14 +460,21 @@ def pack_message(msg: dict) -> bytes:
 def encode_message(msg: dict, d: Definition | None = None) -> bytes:
     """Encode a message, refusing anything a receiver would reject as MALFORMED."""
     data = pack_message(msg)
-    if msg.get("format", NEGOTIATION_FORMAT) != NEGOTIATION_FORMAT:
-        raise ValueError("this implementation encodes format 1 only")
+    fmt = msg.get("format", NEGOTIATION_FORMAT)
+    if fmt not in (NEGOTIATION_FORMAT, NEGOTIATION_FORMAT_2):
+        raise ValueError("this implementation encodes formats 1 and 2 only")
     for key in ("give", "get"):
         for line in msg.get(key, []):
             for field in ("finish", "quantity", "condition"):
                 if not 0 <= line[field] <= 255:
                     raise ValueError(f"{field} {line[field]} does not fit one byte")
-    decode_message(data, d)   # the same checks a receiver makes
+            if fmt == NEGOTIATION_FORMAT and "language" in line:
+                raise ValueError("format 1 carries no language: normalize the lines for it first")
+            if fmt == NEGOTIATION_FORMAT_2:
+                for field in ("condition", "language"):
+                    if not 0 <= line[field] <= 15:
+                        raise ValueError(f"{field} {line[field]} does not fit four bits")
+    decode_message(data, d, fmt)   # the same checks a receiver makes
     return data
 
 
@@ -460,24 +486,26 @@ def _check_side(lines: list[dict], side: str) -> None:
         key = line_key(line)
         if prev is not None and key <= prev:
             raise Rejected("MALFORMED", why=f"{side}: lines not strictly ascending by "
-                                             f"(hash, condition)")
+                                             f"(hash, last byte)")
         prev = key
 
 
-def decode_message(data: bytes, d: Definition | None = None) -> dict:
+def decode_message(data: bytes, d: Definition | None = None,
+                   highest: int = NEGOTIATION_FORMAT) -> dict:
     """Decode and structurally validate one value written to Negotiation.
 
     Checks in this order (SPEC.md 6.5.4, 6.5.6): value length (ATT error), format, header length
     (ATT error), type, revision, exact length, line count, quantity, line order, and, given a
     definition, the finish byte's range. Raises AttError or Rejected. Hash resolution is separate
-    (resolve_lines), because a receiver checks the sender first (SPEC.md 6.5.6).
+    (resolve_lines), because a receiver checks the sender first (SPEC.md 6.5.6). `highest` is the
+    highest format the receiver implements.
     """
     data = bytes(data)
     if len(data) == 0 or len(data) > NEG_MAX_VALUE_BYTES:
         raise AttError()
-    if data[0] != NEGOTIATION_FORMAT:
-        if data[0] > NEGOTIATION_FORMAT:
-            raise Rejected("UNSUPPORTED_FORMAT", NEGOTIATION_FORMAT, f"format {data[0]}")
+    if data[0] > highest:
+        raise Rejected("UNSUPPORTED_FORMAT", highest, f"format {data[0]}")
+    if data[0] == 0:
         raise Rejected("MALFORMED", why="format 0")
     if len(data) < NEG_HEADER_BYTES:
         raise AttError()
@@ -514,8 +542,10 @@ def decode_message(data: bytes, d: Definition | None = None) -> dict:
     lines = []
     for i in range(n):
         raw = body[2 + NEG_LINE_BYTES * i: 2 + NEG_LINE_BYTES * (i + 1)]
-        lines.append({"hash": raw[:8].hex(), "finish": raw[8], "quantity": raw[9],
-                      "condition": raw[10]})
+        line = {"hash": raw[:8].hex(), "finish": raw[8], "quantity": raw[9], "condition": raw[10]}
+        if data[0] == NEGOTIATION_FORMAT_2:
+            line.update(condition=raw[10] & 0x0F, language=raw[10] >> 4)
+        lines.append(line)
     msg["give"], msg["get"] = lines[:give_n], lines[give_n:]
     _check_side(msg["give"], "give")
     _check_side(msg["get"], "get")
@@ -565,7 +595,7 @@ def resolve_lines(msg: dict, table: dict[str, dict], d: Definition) -> dict:
 # --- receipts (SPEC.md 6.5.7) ------------------------------------------------------------------
 
 def encode_receipt(status: str, negotiation_id: str, revision: int, detail: int = 0) -> bytes:
-    return (bytes([NEGOTIATION_FORMAT, STATUS_CODES[status]]) + _id_bytes(negotiation_id)
+    return (bytes([RECEIPT_FORMAT, STATUS_CODES[status]]) + _id_bytes(negotiation_id)
             + revision.to_bytes(2, "big") + bytes([detail]))
 
 
@@ -575,7 +605,7 @@ def decode_receipt(data: bytes) -> dict:
     data = bytes(data)
     if len(data) != RECEIPT_BYTES:
         raise ValueError(f"receipt must be {RECEIPT_BYTES} bytes, got {len(data)}")
-    if data[0] != NEGOTIATION_FORMAT:
+    if data[0] != RECEIPT_FORMAT:
         raise ValueError(f"receipt format {data[0]}")
     return {"format": data[0], "statusCode": data[1], "status": STATUSES.get(data[1]),
             "negotiationId": _id_str(data[2:18]), "revision": int.from_bytes(data[18:20], "big"),
@@ -590,10 +620,10 @@ def receipt_delivered(receipt: dict) -> bool:
 ZERO_ID = "00000000-0000-0000-0000-000000000000"
 
 
-def _echo(data: bytes) -> tuple[str, int]:
-    """The id and revision a receipt echoes: from the header when it is a format-1 header,
+def _echo(data: bytes, highest: int = NEGOTIATION_FORMAT) -> tuple[str, int]:
+    """The id and revision a receipt echoes: from the header when its format is implemented,
     otherwise zero (the layout of an unknown format is not known)."""
-    if len(data) >= NEG_HEADER_BYTES and data[0] == NEGOTIATION_FORMAT:
+    if len(data) >= NEG_HEADER_BYTES and 1 <= data[0] <= highest:
         return _id_str(data[2:18]), int.from_bytes(data[50:52], "big")
     return ZERO_ID, 0
 
@@ -602,7 +632,10 @@ def _echo(data: bytes) -> tuple[str, int]:
 #
 # One device's negotiation state is a plain dict; step() is a pure function
 #     step(config, state, event) -> (new_state, output)
-# config = {"sessionId": str, "definition": Definition, "table": reverse table}.
+# config = {"sessionId": str, "definition": Definition, "table": reverse table,
+#           "highestFormat": int}.
+# A "suggest" event may carry "format", the negotiated format (SPEC.md 6.5.2); a negotiation then
+# keeps the format of its current suggestion for its other messages.
 # This reference holds at most one live negotiation per device (SPEC allows a limit; at the
 # limit a new SUGGEST from another peer is BUSY).
 
@@ -634,7 +667,7 @@ def _terminate(state: dict, n: dict, to: str) -> None:
 
 
 def _send(n: dict, msg: dict, d: Definition, now: int) -> dict:
-    data = encode_message(msg, d)
+    data = encode_message({**msg, "format": n["format"]}, d)
     n["outbox"], n["delivery"], n["lastActivity"] = data.hex(), "sending", now
     return {"send": data.hex()}
 
@@ -667,7 +700,8 @@ def _busy_outbox(n: dict | None) -> bool:
 def _local_suggest(config, state, ev):
     """L1: send a suggestion (new negotiation from IDLE or a terminal state, else next revision)."""
     d, n, now = config["definition"], state["negotiation"], ev["now"]
-    lines = {"give": normalize_lines(ev.get("give", [])), "get": normalize_lines(ev.get("get", []))}
+    fmt = ev.get("format", NEGOTIATION_FORMAT)
+    lines = {side: normalize_lines(ev.get(side, []), fmt) for side in ("give", "get")}
     if n is None or n["state"] in TERMINAL:
         if ev["peer"] not in state["matches"]:
             return _refuse("peer is not a current match")
@@ -682,10 +716,10 @@ def _local_suggest(config, state, ev):
         return _refuse("a delivery is in progress")
     if n["revision"] >= 0xFFFF:
         return _refuse("revision space exhausted")
-    msg = {"type": "SUGGEST", "negotiationId": n["id"], "from": state["me"], "to": n["peer"],
-           "revision": n["revision"] + 1, **lines}
+    msg = {"format": fmt, "type": "SUGGEST", "negotiationId": n["id"], "from": state["me"],
+           "to": n["peer"], "revision": n["revision"] + 1, **lines}
     data = encode_message(msg, d)                       # Rule 1: commit, then deliver
-    n.update(state="SENT", revision=msg["revision"],
+    n.update(state="SENT", format=fmt, revision=msg["revision"],
              current={"revision": msg["revision"], "author": "me",
                       "body": data[NEG_HEADER_BYTES:].hex(),
                       "digest": suggest_digest(data[NEG_HEADER_BYTES:])})
@@ -793,8 +827,9 @@ def _delivery(config, state, ev):
     return {}
 
 
-def _receipt(status: str, data: bytes, detail: int = 0) -> dict:
-    nid, rev = _echo(data)
+def _receipt(status: str, data: bytes, detail: int = 0,
+             highest: int = NEGOTIATION_FORMAT_2) -> dict:
+    nid, rev = _echo(data, highest)
     return {"receipt": encode_receipt(status, nid, rev, detail).hex(), "status": status}
 
 
@@ -802,13 +837,14 @@ def _incoming(config, state, ev):
     """A value written to our Negotiation characteristic, on a connection whose central wrote
     Info with id `connectionInfoId` (None if it wrote none)."""
     d, table, now = config["definition"], config["table"], ev["now"]
+    highest = config.get("highestFormat", NEGOTIATION_FORMAT)
     data = bytes.fromhex(ev["data"])
     try:
-        msg = decode_message(data, d)
+        msg = decode_message(data, d, highest)
     except AttError as e:
         return {"att": e.code}
     except Rejected as e:
-        return _receipt(e.status, data, e.detail)
+        return _receipt(e.status, data, e.detail, highest)
 
     if msg["to"] != state["me"]:
         return _receipt("NOT_FOR_ME", data)
@@ -847,8 +883,9 @@ def _incoming(config, state, ev):
         if n is None or n["id"] != mid:
             n = {"id": mid, "peer": peer, "outbox": None, "delivery": None}
             state["negotiation"] = n
-        n.update(revision=rev, current={"revision": rev, "author": "peer", "body": body.hex(),
-                                        "digest": suggest_digest(body)})
+        n.update(format=data[0], revision=rev,
+                 current={"revision": rev, "author": "peer", "body": body.hex(),
+                          "digest": suggest_digest(body)})
         return applied("RECEIVED")
 
     live = n is not None and n["state"] in LIVE
@@ -899,8 +936,9 @@ class NegotiationEndpoint:
     """A stateful convenience wrapper around step(), for one device."""
 
     def __init__(self, session_id: str, matches: list[str], d: Definition,
-                 table: dict[str, dict]):
-        self.config = {"sessionId": session_id, "definition": d, "table": table}
+                 table: dict[str, dict], highest_format: int = NEGOTIATION_FORMAT):
+        self.config = {"sessionId": session_id, "definition": d, "table": table,
+                       "highestFormat": highest_format}
         self.state = initial_state(session_id, matches)
 
     def apply(self, event: dict) -> dict:
@@ -913,3 +951,79 @@ class NegotiationEndpoint:
     def apply_incoming(self, data: bytes, connection_info_id: str | None, now: int) -> dict:
         return self.apply({"type": "incoming", "data": bytes(data).hex(),
                            "connectionInfoId": connection_info_id, "now": now})
+
+
+# ================================================================================================
+# Card languages (SPEC.md 6.6): optional feature "languages", version 1
+# ================================================================================================
+#
+#   record   {"hash": "<16 hex>", "have": int, "want": int}     masks, from the SENDER's view
+
+FEATURE_LANGUAGES = "languages"
+LANGUAGES_VERSION = 1
+LANGUAGE_RECORD_BYTES = 10
+MAX_LANGUAGE_RECORDS = 2 * MAX_WANT_ENTRIES      # Confirmed and PeerConfirmed, nMax hashes each
+
+#: Bit number per language. 5 and 6 are reserved for later languages.
+LANGUAGE_BITS = {"EN": 0, "DE": 1, "FR": 2, "ES": 3, "IT": 4}
+LANGUAGE_MASK = 0x7F
+#: Bit 7: in `have`, a copy whose language is not known; in `want`, any language will do.
+NOT_KNOWN = ANY_LANGUAGE = 0x80
+
+
+def have_mask(languages: list[str | None]) -> int:
+    """The mask for the copies a device holds. None, or a language without a bit, is not known."""
+    mask = 0
+    for language in languages:
+        mask |= 1 << LANGUAGE_BITS[language] if language in LANGUAGE_BITS else NOT_KNOWN
+    return mask
+
+
+def want_mask(languages: list[str | None], any_language: bool) -> int:
+    """The mask for the copies a device wants. A want that names no language accepts any, and so
+    does every want of a user who matches on any language."""
+    return have_mask(languages) | (ANY_LANGUAGE if any_language else 0)
+
+
+def encode_languages(records: list[dict], disclosed: set[str]) -> bytes:
+    """Encode records, sorted by hash, refusing anything a receiver would not use."""
+    data = b"".join(bytes.fromhex(x["hash"]) + bytes([x["have"], x["want"]])
+                    for x in sorted(records, key=lambda x: int(x["hash"], 16)))
+    decode_languages(data, disclosed)
+    return data
+
+
+def decode_languages(data: bytes, disclosed: set[str]) -> list[dict]:
+    """Decode one Languages value. `disclosed` is Confirmed and PeerConfirmed of this connection.
+
+    Raises AttError for a length fault and ValueError for any other; a value that raises
+    ValueError is used as if the peer had sent nothing.
+    """
+    data = bytes(data)
+    if not data or len(data) % LANGUAGE_RECORD_BYTES \
+            or len(data) > LANGUAGE_RECORD_BYTES * MAX_LANGUAGE_RECORDS:
+        raise AttError()
+    records: list[dict] = []
+    for i in range(0, len(data), LANGUAGE_RECORD_BYTES):
+        raw = data[i:i + LANGUAGE_RECORD_BYTES]
+        record = {"hash": raw[:8].hex(), "have": raw[8], "want": raw[9]}
+        if records and record["hash"] <= records[-1]["hash"]:
+            raise ValueError("records not strictly ascending by hash")
+        if not record["have"] and not record["want"]:
+            raise ValueError(f"{record['hash']} states neither have nor want")
+        if record["hash"] not in disclosed:
+            raise ValueError(f"{record['hash']} was not confirmed on this connection")
+        records.append(record)
+    return records
+
+
+def language_match(have: int | None, want: int | None) -> str:
+    """How one confirmed card is sorted for a user who matches on the specific language:
+    "sure", "notKnown" or "hidden". None: that side sent no record for the card."""
+    if want is not None and want & ANY_LANGUAGE:
+        return "sure"
+    if not have or not want:
+        return "notKnown"
+    if have & want & LANGUAGE_MASK:
+        return "sure"
+    return "notKnown" if have & NOT_KNOWN else "hidden"

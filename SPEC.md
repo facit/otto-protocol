@@ -601,6 +601,7 @@ the same for every game — only the *service* UUID is per-game.
 | `Confirmed` | `d5b48536-a5c6-5b4a-a47c-b71e522615b1` | peripheral → central (read) | the subset of `MyCandidates` the peripheral genuinely wants; empty until `MyCandidates` has been written |
 | `PeerConfirmed` | `a6847f91-12e6-5d80-9f38-9af20b2e807e` | central → peripheral (write) | the subset of `PeerCandidates` the central genuinely wants |
 | `Negotiation` | `a2ec42c3-94c1-594e-9297-00f4778f2915` | both (write + read) | optional: present only on devices that implement the negotiation feature (§6.5) |
+| `Languages` | `90db4322-afb8-53af-9482-dcb6f1a6d0b7` | both (write + read) | optional: present only on devices that implement the card languages feature (§6.6) |
 
 `Info` is a JSON object, the only text payload here:
 
@@ -636,7 +637,8 @@ defined so far:
 
 | Name | Feature | Versions |
 |---|---|---|
-| `negotiation` | Trade negotiation (§6.5); the version is its message format | 1 |
+| `negotiation` | Trade negotiation (§6.5); the version is its message format | 1, 2 |
+| `languages` | Card languages (§6.6) | 1 |
 
 A device that implements none of them MAY omit `features`.
 
@@ -717,6 +719,9 @@ already computed its own candidate list. Both directions are then resolved in on
 7. Once the `PeerConfirmed` write has been acknowledged (or has failed), central disconnects. It
    MUST NOT disconnect straight after queuing that write: a disconnect issued alongside it can
    drop the write, leaving the peripheral without its half.
+
+Two devices that both implement the optional feature `languages` exchange the languages of the
+confirmed cards between steps 6 and 7 (§6.6.2).
 
 Steps 2 and 6 are what make one connection sufficient — 6 for the cards, 2 for the name to put
 beside them. An earlier draft stopped at step 5 on the reasoning
@@ -820,7 +825,7 @@ prevention of it.
 honest claim is bounded, reciprocal disclosure of a small slice — not confidentiality. Any product
 copy promising more than that is wrong.
 
-### 6.5 Trade negotiation (optional feature `negotiation`, format 1)
+### 6.5 Trade negotiation (optional feature `negotiation`, formats 1 and 2)
 
 After §6.3 two people know *that* they can trade. This optional feature lets them agree *what* to
 trade, phone to phone: one side sends a **suggestion** (cards to give and to get, with quantities),
@@ -855,8 +860,9 @@ the service while trading; one that does not MUST NOT.
   `Confirmed` pattern of §6.3 step 4, for the same reasons; in particular there are no
   notifications (§6.3, "`Confirmed` is read, not notified").
 - ATT errors are used for transport faults only: `invalidAttributeValueLength` for an empty value,
-  a value over 512 bytes, or a format-1 value shorter than its 52-byte header (§6.5.6). Every other
-  outcome, including every rejection, travels in the receipt. No custom ATT error codes are used.
+  a value over 512 bytes, or a value in an implemented format shorter than its 52-byte header
+  (§6.5.6). Every other outcome, including every rejection, travels in the receipt. No custom ATT
+  error codes are used.
 
 A message never needs more than one attribute value: the largest is 494 bytes (§6.5.4), so there is
 no app-level chunking or framing. A value longer than MTU − 3 is an ordinary ATT long (prepared)
@@ -866,8 +872,10 @@ one read even at the minimum MTU.
 #### 6.5.2 Feature discovery and format
 
 A device declares the feature in its `Info` (§6.1) as `"features": { "negotiation": N }`, where `N`
-is the highest negotiation **format** it implements. This document defines format 1; every
-implementation of the feature MUST accept format 1.
+is the highest negotiation **format** it implements. This document defines format 1, described in
+§§6.5.3–6.5.11, and format 2, which adds a card language to each line (§6.5.12). Every
+implementation of the feature MUST accept format 1, and one that implements format 2 MUST accept
+both.
 
 - A sender learns support from the peer's `Info` before it offers the feature to its user. The
   definitive check is the characteristic's presence at delivery time (§6.5.3), which also covers a
@@ -927,7 +935,7 @@ Binary, big-endian. Every message starts with a 52-byte header:
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 1 | `format`: `0x01` |
+| 0 | 1 | `format`: `0x01`, or `0x02` for format 2 (§6.5.12) |
 | 1 | 1 | `type`: `0x01` SUGGEST, `0x02` ACCEPT, `0x03` DECLINE, `0x04` CANCEL; any other value is `MALFORMED` |
 | 2 | 16 | `negotiationId`: chosen at random (a version-4 UUID, RFC 4122 byte order) by the sender of revision 1. Receivers treat it as 16 opaque bytes. |
 | 18 | 16 | `from`: the sender's session id (its `Info.id`, §6.1), as the UUID's 16 bytes |
@@ -1194,6 +1202,139 @@ per second; one negotiation at a time.
 worked example, holds byte vectors for every message type and receipt status, rejected inputs,
 feature-discovery cases, and scenarios: sequences of events for two or three devices with the
 output and state each must produce, written as plain data so they can be replayed in any language.
+
+#### 6.5.12 Format 2: a language per line
+
+Format 2 is format 1 with two changes. Everything else in §6.5, including every length and the
+40-line maximum, is the same.
+
+1. `format` (byte 0 of the header) is `0x02`.
+2. The last byte of a line (offset 10) holds two values: the card's **language** in the high 4 bits
+   and the `condition` of §6.5.4 in the low 4 bits.
+
+| Language value | Meaning |
+|---|---|
+| 0 | not stated |
+| 1 | English |
+| 2 | German |
+| 3 | French |
+| 4 | Spanish |
+| 5 | Italian |
+
+Language values 6–15 and condition values 8–15 are reserved; a receiver MUST read an unknown value
+as 0 and does not reject the line. The language is the one printed on the card. A sender that does
+not know it sends 0.
+
+**Line identity is `(hash, language, condition)`.** Within each side, lines MUST be strictly
+ascending by `hash`, then by the last byte as an unsigned number. The same card in two languages is
+two lines.
+
+The language sits in the condition byte because the message has no room for another one: 40 lines of
+12 bytes would make a SUGGEST of 534 bytes, over the 512-byte limit of §6.2.
+
+- **With a peer that implements format 1 only** (§6.5.2), the sender sends format 1. It drops the
+  language and adds the quantities of lines that then have the same `(hash, condition)`. It SHOULD
+  tell its user that the languages are not sent.
+- ACCEPT, DECLINE and CANCEL are sent in the format of the negotiation's current suggestion. A new
+  suggestion MAY use another format than the one it replaces.
+- **Receipts do not change.** Their `format` byte stays `0x01` (§6.5.7).
+- A language is a statement by the sender, like a condition. It is not part of the card's identity
+  (§4.4), and a line is never refused because of it.
+
+[`vectors/negotiation-v2.json`](vectors/negotiation-v2.json) holds messages, line merging for both
+formats, rejected inputs, feature-discovery cases and one scenario.
+
+### 6.6 Card languages (optional feature `languages`, version 1)
+
+The same card is printed in several languages, and a card's identity does not say which (§4.4). That
+stays so: a language in the identity would change the hash of every card, and devices that do not
+know the new field would silently stop matching with those that do. This optional feature sends the
+languages beside the unchanged hashes. An implementation without it is a complete implementation of
+v1.
+
+#### 6.6.1 The `Languages` characteristic
+
+`Languages` is in the §6.1 table: read and write with response, in the same per-game service, with a
+UUID derived like the others. An implementation that supports the feature declares
+`"languages": 1` in `Info.features` and MUST include the characteristic while trading. One that does
+not MUST NOT include it.
+
+A value is a list of 10-byte **records**, with no header and no separators:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | `hash`: the card's 8-byte hash, exactly the §6.2 wire form |
+| 8 | 1 | `have`: the languages of the copies the sender holds for trade |
+| 9 | 1 | `want`: the languages the sender wants |
+
+Both masks are from the sender's point of view:
+
+| Bit | In `have` | In `want` |
+|---|---|---|
+| 0 | English | English |
+| 1 | German | German |
+| 2 | French | French |
+| 3 | Spanish | Spanish |
+| 4 | Italian | Italian |
+| 5, 6 | reserved for later languages | reserved for later languages |
+| 7 | a copy whose language is not known | any language will do |
+
+A mask of 0 means that the sender does not hold, or does not want, the card. Records MUST be strictly
+ascending by `hash` (as an unsigned 64-bit number), and at least one mask of each record MUST be
+other than 0. A value has at most 48 records (480 bytes): `nMax` cards in each direction.
+
+#### 6.6.2 Exchange
+
+Only when **both** `Info` objects declare the feature, and `Confirmed` or `PeerConfirmed` holds at
+least one hash, the central does this between steps 6 and 7 of §6.3:
+
+1. After the `PeerConfirmed` write is acknowledged, it writes its own records to `Languages`, with
+   response.
+2. It reads `Languages`: the peripheral's records.
+
+A sender MUST include only cards whose hash is in `Confirmed` or `PeerConfirmed` of **this
+connection**. So the feature discloses the languages of cards that both sides already know about,
+and no other card. A peripheral MUST return an empty value until the central has written `Languages`
+on the same connection, for the reason given in §6.4, and MUST answer each central only with the
+records for that central's exchange.
+
+**Receiving a value.** An empty value, one over 480 bytes, or one that is not a whole number of
+records gets the ATT error `invalidAttributeValueLength` when it is written. Any other fault (order,
+a repeated hash, two empty masks, a hash that was not confirmed on this connection) means that the
+whole value is used as if the peer had sent nothing. The write still succeeds.
+
+**The step is never needed for a match.** If it fails at any point, both devices keep the result of
+§6.3 and treat the peer's languages as not known.
+
+#### 6.6.3 Matching on a specific language
+
+A user either matches on **any language** or on **the specific language**. The choice is local. It
+affects the wire in one way: a user who matches on any language sends every `want` mask with bit 7
+set. A wanted card for which the user named no language has bit 7 set too.
+
+For a user who matches on any language, every confirmed card is a match, as without this feature.
+
+For a user who matches on the specific language, each confirmed card is judged by the holder's `have`
+and the other side's `want`, in this order:
+
+1. Bit 7 of `want` is set: **sure**.
+2. There is no record for either side, or the mask needed is 0: **language not known**.
+3. `have` and `want` share a bit among bits 0–6: **sure**.
+4. Bit 7 of `have` is set: **language not known**.
+5. Otherwise: not a match for this user.
+
+A card judged "language not known" MUST be marked so, and MUST NOT be shown as a sure match. Two
+users can see different results for one exchange, because each judges by their own choice.
+
+The records are unauthenticated, like everything else a peer sends (§9). They help two people decide
+whether to talk. They do not prove what language a card is in.
+
+#### 6.6.4 Conformance
+
+[`reference.py`](reference.py) implements the codec (`encode_languages`, `decode_languages`), the
+masks (`have_mask`, `want_mask`) and the rule of §6.6.3 (`language_match`).
+[`vectors/languages-v1.json`](vectors/languages-v1.json) holds masks, payloads, rejected values,
+feature-discovery cases and match results.
 
 ## 7. Proximity filtering and match ranking
 
